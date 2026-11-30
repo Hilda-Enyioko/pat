@@ -41,7 +41,7 @@ pub struct Reservation {
     pub mint: Option<Pubkey>,
     pub bump: u8,              // 1
 }
-// INIT_SPACE = 101, account size = 8 + 101 = 109
+// INIT_SPACE = 167, account size = 8 + 167 = 175 (pinned by the `account_sizes_are_pinned` test)
 
 impl Reservation {
     pub const SPACE: usize = 8 + Self::INIT_SPACE;
@@ -121,7 +121,7 @@ impl Reservation {
             .ok_or(error!(PatError::Overflow))
     }
 
-        pub fn is_delegated(&self) -> bool {
+    pub fn is_delegated(&self) -> bool {
         self.delegate.is_some()
     }
 
@@ -168,7 +168,7 @@ pub struct Payment {
     pub mint: Option<Pubkey>,
     pub bump: u8,               // 1
 }
-// INIT_SPACE = 166, account size = 8 + 166 = 174
+// INIT_SPACE = 200, account size = 8 + 200 = 208 (pinned by the `account_sizes_are_pinned` test)
 
 impl Payment {
     pub const SPACE: usize = 8 + Self::INIT_SPACE;
@@ -448,7 +448,6 @@ mod tests {
         println!("GOLDEN_INTENT_HEX={}", hex);
     }
 }
-
 
 #[cfg(test)]
 mod reserve_param_tests {

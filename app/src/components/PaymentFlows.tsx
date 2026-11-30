@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { PublicKey, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { Scanner } from "@yudiel/react-qr-scanner";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
@@ -30,7 +30,15 @@ import {
   serializeIntentSigningBytes,
   type SignedIntentPayload,
 } from "../lib/intent";
-import { buildSettleIx, fetchReservation, mapProgramError } from "../lib/pat";
+import { buildSettleIx, fetchReservation, ForeignProgramError, mapProgramError } from "../lib/pat";
+import {
+  evaluateAcceptance,
+  exposureOnReservation,
+  getMerchantPolicy,
+  getReservationSnapshot,
+  saveReservationSnapshot,
+  snapshotFromAccount,
+} from "../lib/merchantPolicy";
 import { lamportsToSol, solToLamports, shortKey } from "../lib/format";
 import { Field, inputClass } from "./site/Field";
 import { PageHeading } from "./site/PageHeading";
@@ -79,11 +87,9 @@ export function SignPayment({
   const [shown, setShown] = useState<ShownPayment | null>(null);
   const [reopened, setReopened] = useState<ShownPayment | null>(null);
 
-  useEffect(() => {
-    if (!ledgers.some((l) => l.reservation === selected)) {
-      setSelected(ledgers[0]?.reservation ?? "");
-    }
-  }, [ledgers, selected]);
+  const activeReservation = ledgers.some((l) => l.reservation === selected)
+    ? selected
+    : (ledgers[0]?.reservation ?? "");
 
   async function signPayment() {
     let paymentId = "";
@@ -91,7 +97,7 @@ export function SignPayment({
       if (!publicKey) throw new InputError("Connect your wallet first.");
       if (!signMessage) throw new Error("This wallet can't sign messages, which PAT needs to authorise offline payments. Try Phantom or Solflare.");
 
-      const ledger = ledgers.find((l) => l.reservation === selected);
+      const ledger = ledgers.find((l) => l.reservation === activeReservation);
       if (!ledger) throw new InputError("Choose an active reservation.");
 
       let merchantKey: PublicKey;
@@ -119,7 +125,7 @@ export function SignPayment({
         b.toString(16).padStart(2, "0")
       ).join("");
 
-      const debit = await debitForPayment(selected, { paymentId, amount: lamports }, now);
+      const debit = await debitForPayment(activeReservation, { paymentId, amount: lamports }, now);
       const createdAt = Math.max(
         now,
         Math.floor(ledger.history.find((h) => h.paymentId === paymentId)?.createdAt ?? 0),
@@ -130,7 +136,7 @@ export function SignPayment({
         paymentId: Uint8Array.from(paymentId.match(/.{2}/g)!, (x) => parseInt(x, 16)),
         payer: publicKey,
         merchant: merchantKey,
-        reservation: new PublicKey(selected),
+        reservation: new PublicKey(activeReservation),
         amount: lamports,
         createdAt: BigInt(Math.min(createdAt, ledger.expiresAt)),
         expiresAt: BigInt(Math.min(createdAt + 3600, ledger.expiresAt)),
@@ -158,7 +164,7 @@ export function SignPayment({
       }
 
       const encoded = encodeSignedPayload(next, signature);
-      await addHistoryEntry(selected, {
+      await addHistoryEntry(activeReservation, {
         paymentId,
         merchant: merchantKey.toBase58(),
         amount: lamports.toString(),
@@ -202,7 +208,7 @@ export function SignPayment({
                 <select
                   id="reservationSelect"
                   className={cn(inputClass, "cursor-pointer appearance-none pr-12")}
-                  value={selected}
+                  value={activeReservation}
                   onChange={(e) => setSelected(e.target.value)}
                 >
                   {ledgers.length === 0 && (
@@ -341,7 +347,7 @@ export function MerchantSettlement() {
   // The scanner reports the same code many times a second; handle each code once.
   const lastScan = useRef<string | null>(null);
 
-  function consume(value: string) {
+  async function consume(value: string) {
     try {
       let data: { intent: Record<string, unknown>; signature: string };
       let next: SignedIntentPayload;
@@ -364,6 +370,46 @@ export function MerchantSettlement() {
         throw new Error("The payer's signature doesn't match this payment. It may have been altered. Don't accept it.");
       }
       const paymentId = hexOf(next.paymentId);
+
+      // Offline acceptance policy (checks M2-M9). A valid signature only proves who signed,
+      // not that money stands behind it, so refresh the reservation when online and judge
+      // the payment against it before the merchant hands over anything.
+      const nowLocal = Math.floor(Date.now() / 1000);
+      const reservationAddr = next.reservation.toBase58();
+      let snapshot = getReservationSnapshot(reservationAddr);
+      try {
+        const acct = await Promise.race([
+          fetchReservation(connection, next.reservation),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("rpc timeout")), 4000)),
+        ]);
+        if (!acct) {
+          throw new InputError(
+            "This reservation does not exist on-chain: it was never created, or the payer has already withdrawn it. Don't accept this payment.",
+          );
+        }
+        snapshot = snapshotFromAccount(reservationAddr, acct, nowLocal);
+        saveReservationSnapshot(snapshot);
+      } catch (e) {
+        if (e instanceof InputError) throw e;
+        if (e instanceof ForeignProgramError) {
+          throw new InputError("This reservation does not belong to PAT. Don't accept this payment.");
+        }
+        // Offline or RPC unreachable: fall back to the last snapshot; check M8 limits how old it may be.
+      }
+      const held = getMerchantPending();
+      const verdict = evaluateAcceptance(next, {
+        policy: getMerchantPolicy(),
+        nowLocal,
+        merchantKey: publicKey ?? null,
+        snapshot,
+        acceptedUnsettled: exposureOnReservation(held, reservationAddr, paymentId),
+        alreadyPending: held.some((p) => p.paymentId === paymentId),
+      });
+      if (!verdict.ok) {
+        throw new InputError(`Don't accept this payment. ${verdict.blocks.map((b) => b.message).join(" ")}`);
+      }
+      verdict.warnings.forEach((w) => notify.warning("Check this payment", w, { key: "scan-warn" }));
+
       setParsed(next);
       setSignature(sig);
       setVerified(value);
@@ -377,14 +423,7 @@ export function MerchantSettlement() {
           verifiedAt: Math.floor(Date.now() / 1000),
         }),
       );
-      // The chain accepts a payment until the reservation's settle window closes, so an
-      // old intent can still settle; the simulation reports it if the window has closed.
-      const stale = Number(next.expiresAt) < Math.floor(Date.now() / 1000);
-      setStatus(
-        stale
-          ? "Signature valid, signed over an hour ago. It settles if the payer's settle window is still open."
-          : "Signature valid. Settle online to confirm funds.",
-      );
+      setStatus("Payment checked. Settle online to confirm funds.");
       if (publicKey && !next.merchant.equals(publicKey)) {
         notify.warning(
           "Paid to another wallet",
@@ -604,7 +643,7 @@ export function MerchantSettlement() {
     }
   }
 
-  const isValid = status.startsWith("Signature valid") || status.startsWith("Payment settled");
+  const isValid = status.startsWith("Signature valid") || status.startsWith("Payment settled") || status.startsWith("Payment checked");
 
   const settled = status.startsWith("Payment settled");
   const openId = parsed ? hexOf(parsed.paymentId) : null;
@@ -624,7 +663,7 @@ export function MerchantSettlement() {
                   const value = r[0]?.rawValue;
                   if (!value || value === lastScan.current) return;
                   lastScan.current = value;
-                  consume(value);
+                  void consume(value);
                 }}
                 onError={() =>
                   notify.warning("Camera unavailable", "Allow camera access, or paste the signed payload instead.", { key: "camera" })
@@ -644,7 +683,7 @@ export function MerchantSettlement() {
                 rows={4}
               />
             </Field>
-            <PillButton type="button" tone="light" text="Verify payment" onClick={() => consume(raw)} className="w-full" />
+            <PillButton type="button" tone="light" text="Verify payment" onClick={() => void consume(raw)} className="w-full" />
           </div>
         </section>
 
@@ -723,7 +762,7 @@ export function MerchantSettlement() {
               action: "Open",
               disabled: settling,
               onOpen: () => {
-                consume(p.payload);
+                void consume(p.payload);
                 window.scrollTo({ top: 0, behavior: "smooth" });
               },
             }))}
