@@ -85,6 +85,8 @@ export const config = {
   corsOrigins: (process.env.CORS_ORIGINS ?? "*").split(",").map((x) => x.trim()).filter(Boolean),
   /** USSD service code shown to users, e.g. the Africa's Talking sandbox code. */
   serviceCode: process.env.USSD_SERVICE_CODE ?? "*384*50549#",
+  /** Optional shared secret to authenticate USSD gateway callbacks. */
+  ussdCallbackToken: process.env.USSD_CALLBACK_TOKEN ?? "",
   at: {
     username: process.env.AT_USERNAME ?? "",
     apiKey: process.env.AT_API_KEY ?? "",
