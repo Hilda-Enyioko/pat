@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "start": "tsx src/index.ts",
-    "dev": "tsx src/server.ts",
+    "dev": "tsx src/index.ts",
     "sim": "tsx src/cli-sim.ts",
     "seed": "tsx scripts/seed.ts",
     "db": "psql \"$DATABASE_URL\" -f sql/schema.sql"
