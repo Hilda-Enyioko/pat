@@ -3,34 +3,18 @@ import type { SignedIntentPayload } from "./intent";
 import { DEVNET_CLUSTER, INTENT_VERSION } from "./intent";
 import type { ReservationAccount } from "./pat";
 
-/**
- * Merchant-side acceptance checks for the QR rail (model checks M2-M9).
- *
- * The chain cannot protect a merchant who hands over goods against an intent it has not
- * settled yet, so everything here runs on the merchant's device before it accepts.
- * `evaluateAcceptance` is pure: callers pass in the clock, the merchant's wallet key,
- * the last known reservation state and what is already accepted-but-unsettled.
- */
-
 export interface MerchantPolicy {
-  /** M5: longest intent window (expires_at - created_at) the merchant accepts, in seconds. */
   maxWindowSecs: number;
-  /** M4: assumed maximum clock skew between this device and chain time (delta), in seconds. */
   clockSkewSecs: number;
-  /** M8: oldest reservation snapshot (S) the merchant will rely on, in seconds. */
   maxSyncAgeSecs: number;
-  /** M6: largest single offline sale in lamports (A_M). null = only the reservation's per-payment cap applies. */
   maxSaleAmount: string | null;
-  /** M2: block payments addressed to any wallet other than the connected one. Off only for relayers. */
   requireOwnPayee: boolean;
-  /** M7: accept without ever having read the reservation. Off by default: this is the ghost-reservation attack. */
   allowUnknownReservation: boolean;
+  maxTotalExposure: string | null;
+  minSettleBudgetSecs: number;
+  requireSlotCheck: boolean;
 }
 
-/**
- * PLACEHOLDER VALUES. They are configurable on purpose: the research (risk model, Part 1 variable
- * definition) is meant to set them from measurements, not from these guesses.
- */
 export const DEFAULT_MERCHANT_POLICY: MerchantPolicy = {
   maxWindowSecs: 3600,
   clockSkewSecs: 120,
@@ -38,9 +22,11 @@ export const DEFAULT_MERCHANT_POLICY: MerchantPolicy = {
   maxSaleAmount: null,
   requireOwnPayee: true,
   allowUnknownReservation: false,
+  maxTotalExposure: null,
+  minSettleBudgetSecs: 0,
+  requireSlotCheck: true,
 };
 
-/** What the merchant last read from the chain about one reservation. All numbers as strings so it is JSON-safe. */
 export interface ReservationSnapshot {
   address: string;
   owner: string;
@@ -52,21 +38,21 @@ export interface ReservationSnapshot {
   delegate: string | null;
   mint: string | null;
   syncedAt: number;
+  rentReserve?: string;
+  paymentsSettled?: number;
+  paymentRent?: string;
 }
 
-export type AcceptanceCheck = "M2" | "M3" | "M4" | "M5" | "M6" | "M7" | "M8";
+export type AcceptanceCheck = "M2" | "M3" | "M4" | "M5" | "M6" | "M7" | "M8" | "M11" | "M12" | "M13";
 
 export interface AcceptanceContext {
   policy: MerchantPolicy;
-  /** Merchant device clock, unix seconds (no chain offset: that is the point of the skew allowance). */
   nowLocal: number;
-  /** The merchant's connected wallet, if any. */
   merchantKey: PublicKey | null;
-  /** Last known reservation state, or null if never read. */
   snapshot: ReservationSnapshot | null;
-  /** Value this merchant already accepted on the same reservation and has not seen settled. */
   acceptedUnsettled: bigint;
-  /** Same payment_id already in the merchant's pending list (a rescan). */
+  acceptedUnsettledCount: number;
+  totalAcceptedUnsettled: bigint;
   alreadyPending?: boolean;
   expectedCluster?: number;
 }
@@ -81,11 +67,12 @@ export function evaluateAcceptance(intent: SignedIntentPayload, ctx: AcceptanceC
   const { policy, nowLocal, merchantKey, snapshot, acceptedUnsettled } = ctx;
   const blocks: AcceptanceResult["blocks"] = [];
   const warnings: string[] = [];
-  const block = (check: AcceptanceCheck, message: string) => blocks.push({ check, message });
+  const block = (check: AcceptanceCheck, message: string) => {
+    blocks.push({ check, message });
+  };
   const now = BigInt(nowLocal);
   const skew = BigInt(policy.clockSkewSecs);
 
-  // M2: payee is me.
   if (policy.requireOwnPayee) {
     if (!merchantKey) {
       block("M2", "Connect your wallet so PAT can check that this payment is addressed to you.");
@@ -94,27 +81,28 @@ export function evaluateAcceptance(intent: SignedIntentPayload, ctx: AcceptanceC
     }
   }
 
-  // M3: structural.
   if (intent.version !== INTENT_VERSION) block("M3", "Unsupported payment version.");
   if (intent.cluster !== (ctx.expectedCluster ?? DEVNET_CLUSTER)) block("M3", "This payment is for a different network.");
   if (intent.amount <= 0n) block("M3", "The payment amount must be greater than zero.");
 
-  // M4: not expired, not dated in the future, allowing for clock skew.
   if (now + skew > intent.expiresAt) block("M4", "This payment has expired. Ask the payer for a new one.");
   if (intent.createdAt > now + skew) block("M4", "This payment is dated in the future. Check your device clock.");
   if (intent.createdAt > intent.expiresAt) block("M4", "This payment's time window is invalid.");
 
-  // M5: the payer chooses the window, so the merchant caps it (the wallet's 1h is a wallet habit, not a rule).
   if (intent.expiresAt - intent.createdAt > BigInt(policy.maxWindowSecs)) {
     block("M5", "This payment stays valid for longer than you accept. Ask for a shorter one.");
   }
 
-  // M6: merchant's own sale cap.
   if (policy.maxSaleAmount !== null && intent.amount > BigInt(policy.maxSaleAmount)) {
     block("M6", "This is above the largest offline sale you accept.");
   }
 
-  // M7 / M8: reservation state.
+  if (policy.maxTotalExposure !== null) {
+    if (ctx.totalAcceptedUnsettled + intent.amount > BigInt(policy.maxTotalExposure)) {
+      block("M11", "Accepting this would take your unsettled offline sales above your total limit. Settle some payments first.");
+    }
+  }
+
   if (!snapshot) {
     if (policy.allowUnknownReservation) {
       warnings.push("This reservation has never been checked on-chain. Nothing proves the payer has funds behind it.");
@@ -147,17 +135,76 @@ export function evaluateAcceptance(intent: SignedIntentPayload, ctx: AcceptanceC
     if (nowLocal - snapshot.syncedAt > policy.maxSyncAgeSecs) {
       block("M8", "Reservation state is too old to rely on. Go online to refresh it.");
     }
+
+    if (policy.minSettleBudgetSecs > 0) {
+      const budget = snapshot.settleDeadline - (nowLocal + policy.clockSkewSecs);
+      if (budget < policy.minSettleBudgetSecs) {
+        block("M12", "There is not enough time left to settle this payment before the reservation's settle window closes. Don't accept it unless you will be online sooner.");
+      }
+    }
+
+    if (policy.requireSlotCheck) {
+      if (snapshot.rentReserve === undefined || !snapshot.paymentRent || BigInt(snapshot.paymentRent) <= 0n) {
+        block("M13", "PAT cannot tell how many payment slots this reservation has left. Go online once to refresh it.");
+      } else {
+        const slotsLeft = BigInt(snapshot.rentReserve) / BigInt(snapshot.paymentRent);
+        if (BigInt(ctx.acceptedUnsettledCount) + 1n > slotsLeft) {
+          block("M13", "This reservation does not have enough payment slots left for this payment and the ones you already accepted.");
+        }
+      }
+    }
   }
 
-  // M9: a rescan of the same payment is harmless, so only note it.
   if (ctx.alreadyPending) warnings.push("You already hold this payment. It will not be counted twice.");
 
   return { ok: blocks.length === 0, blocks, warnings };
 }
 
-/** Sum of accepted-but-unsettled amounts on one reservation, excluding one payment_id (the one being re-checked). */
+export interface PendingLike {
+  paymentId: string;
+  amount: string;
+  payload: string;
+}
+
+export interface ExposureStats {
+  onReservation: bigint;
+  countOnReservation: number;
+  total: bigint;
+}
+
+export function exposureStats(
+  pending: PendingLike[],
+  reservation: string,
+  excludePaymentId: string,
+  nowLocal: number,
+  settleDeadlineOf: (reservation: string) => number | undefined,
+): ExposureStats {
+  const out: ExposureStats = { onReservation: 0n, countOnReservation: 0, total: 0n };
+  for (const p of pending) {
+    if (p.paymentId === excludePaymentId) continue;
+    let res: string | undefined;
+    try {
+      const parsed = JSON.parse(p.payload) as { intent?: { reservation?: string } };
+      res = parsed.intent?.reservation;
+    } catch {
+      res = undefined;
+    }
+    if (res !== undefined) {
+      const deadline = settleDeadlineOf(res);
+      if (deadline !== undefined && nowLocal > deadline) continue;
+    }
+    const amount = BigInt(p.amount);
+    out.total += amount;
+    if (res === reservation) {
+      out.onReservation += amount;
+      out.countOnReservation += 1;
+    }
+  }
+  return out;
+}
+
 export function exposureOnReservation(
-  pending: { paymentId: string; amount: string; payload: string }[],
+  pending: PendingLike[],
   reservation: string,
   excludePaymentId: string,
 ): bigint {
@@ -168,13 +215,18 @@ export function exposureOnReservation(
       const parsed = JSON.parse(p.payload) as { intent?: { reservation?: string } };
       if (parsed.intent?.reservation === reservation) total += BigInt(p.amount);
     } catch {
-      /* an unreadable entry cannot be attributed to a reservation */
+      // Ignore malformed payloads.
     }
   }
   return total;
 }
 
-export function snapshotFromAccount(address: string, a: ReservationAccount, syncedAt: number): ReservationSnapshot {
+export function snapshotFromAccount(
+  address: string,
+  a: ReservationAccount,
+  syncedAt: number,
+  paymentRent: bigint | null = null,
+): ReservationSnapshot {
   return {
     address,
     owner: a.owner.toBase58(),
@@ -186,10 +238,11 @@ export function snapshotFromAccount(address: string, a: ReservationAccount, sync
     delegate: a.delegate ? a.delegate.toBase58() : null,
     mint: a.mint ? a.mint.toBase58() : null,
     syncedAt,
+    rentReserve: a.rentReserve.toString(),
+    paymentsSettled: a.paymentsSettled,
+    ...(paymentRent !== null ? { paymentRent: paymentRent.toString() } : {}),
   };
 }
-
-// ---- browser storage (guarded: storage can be missing, full or cleared) ----
 
 const SNAPSHOTS_KEY = "pat:merchant_reservations";
 const POLICY_KEY = "pat:merchant_policy";
@@ -213,7 +266,7 @@ export function saveReservationSnapshot(s: ReservationSnapshot): void {
     all[s.address] = s;
     localStorage.setItem(SNAPSHOTS_KEY, JSON.stringify(all));
   } catch {
-    /* storage unavailable: the next acceptance simply has no snapshot and is blocked by M7 */
+    // Storage unavailable; next check falls back to missing snapshot.
   }
 }
 
@@ -226,7 +279,7 @@ export function saveMerchantPolicy(p: Partial<MerchantPolicy>): MerchantPolicy {
   try {
     localStorage.setItem(POLICY_KEY, JSON.stringify(next));
   } catch {
-    /* keep the in-memory value for this call */
+    // Keep the in-memory value for this call.
   }
   return next;
 }

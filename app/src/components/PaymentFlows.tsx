@@ -30,10 +30,16 @@ import {
   serializeIntentSigningBytes,
   type SignedIntentPayload,
 } from "../lib/intent";
-import { buildSettleIx, fetchReservation, ForeignProgramError, mapProgramError } from "../lib/pat";
+import {
+  buildSettleIx,
+  fetchReservation,
+  ForeignProgramError,
+  mapProgramError,
+  PAYMENT_SPACE,
+} from "../lib/pat";
 import {
   evaluateAcceptance,
-  exposureOnReservation,
+   exposureStats,
   getMerchantPolicy,
   getReservationSnapshot,
   saveReservationSnapshot,
@@ -377,6 +383,7 @@ export function MerchantSettlement() {
       const nowLocal = Math.floor(Date.now() / 1000);
       const reservationAddr = next.reservation.toBase58();
       let snapshot = getReservationSnapshot(reservationAddr);
+      const previous = snapshot;
       try {
         const acct = await Promise.race([
           fetchReservation(connection, next.reservation),
@@ -387,7 +394,10 @@ export function MerchantSettlement() {
             "This reservation does not exist on-chain: it was never created, or the payer has already withdrawn it. Don't accept this payment.",
           );
         }
-        snapshot = snapshotFromAccount(reservationAddr, acct, nowLocal);
+        const rent = await connection.getMinimumBalanceForRentExemption(PAYMENT_SPACE).catch(() => null);
+        const paymentRent =
+          rent !== null ? BigInt(rent) : previous?.paymentRent ? BigInt(previous.paymentRent) : null;
+        snapshot = snapshotFromAccount(reservationAddr, acct, nowLocal, paymentRent);
         saveReservationSnapshot(snapshot);
       } catch (e) {
         if (e instanceof InputError) throw e;
@@ -397,12 +407,15 @@ export function MerchantSettlement() {
         // Offline or RPC unreachable: fall back to the last snapshot; check M8 limits how old it may be.
       }
       const held = getMerchantPending();
+      const stats = exposureStats(held, reservationAddr, paymentId, nowLocal, (r) => getReservationSnapshot(r)?.settleDeadline);
       const verdict = evaluateAcceptance(next, {
         policy: getMerchantPolicy(),
         nowLocal,
         merchantKey: publicKey ?? null,
         snapshot,
-        acceptedUnsettled: exposureOnReservation(held, reservationAddr, paymentId),
+        acceptedUnsettled: stats.onReservation,
+        acceptedUnsettledCount: stats.countOnReservation,
+        totalAcceptedUnsettled: stats.total,
         alreadyPending: held.some((p) => p.paymentId === paymentId),
       });
       if (!verdict.ok) {
