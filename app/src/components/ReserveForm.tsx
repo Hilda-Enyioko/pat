@@ -130,7 +130,10 @@ export function ReserveForm({ onCreated }: { onCreated: () => void }) {
       if (!acct) throw new Error("Reservation not found after confirmation");
 
       const clockOffset = now - Math.floor(Date.now() / 1000);
-      await initLedgerIfAbsent(reservation.toBase58(), acct, { maxPayments: max, clockOffset });
+      const paymentRent =
+        rents?.payment.toString() ??
+        (await connection.getMinimumBalanceForRentExemption(PAYMENT_SPACE).then(String).catch(() => undefined));
+      await initLedgerIfAbsent(reservation.toBase58(), acct, { maxPayments: max, paymentRent, clockOffset });
 
       if (navigator.storage?.persist) await navigator.storage.persist().catch(() => undefined);
 

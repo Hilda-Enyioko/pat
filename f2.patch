@@ -1,0 +1,298 @@
+diff --git a/app/src/lib/ledger.ts b/app/src/lib/ledger.ts
+--- a/app/src/lib/ledger.ts
++++ b/app/src/lib/ledger.ts
+@@ -2,7 +2,7 @@ import localforage from "localforage";
+ import type { Connection } from "@solana/web3.js";
+ import { PublicKey } from "@solana/web3.js";
+ import type { ReservationAccount } from "./pat";
+-import { fetchReservation, ForeignProgramError, PAYMENT_SEED } from "./pat";
++import { fetchReservation, ForeignProgramError, PAYMENT_SEED, PAYMENT_SPACE } from "./pat";
+ import { PROGRAM_ID } from "../config";
+ import type { WalletHistory, ChainPayment } from "./chainHistory";
+ 
+@@ -101,6 +101,10 @@ export interface OfflineLedger {
+   nextSequence: number;
+   syncedAt: number;
+   maxPayments?: number;
++  /** Receipt rent still prepaid on the reservation, in lamports, as of the last sync. */
++  rentReserveOnChain?: string;
++  /** Rent-exempt minimum of one Payment account, in lamports, as of the last sync. */
++  paymentRent?: string;
+   clockOffset?: number;
+   restoredFromChain?: boolean;
+   withdrawn?: boolean;
+@@ -130,7 +134,9 @@ export type LedgerErrorCode =
+   | "ZERO_AMOUNT"
+   | "OVER_PER_PAYMENT_CAP"
+   | "INSUFFICIENT_OFFLINE_BALANCE"
+-  | "WRONG_RAIL";
++  | "WRONG_RAIL"
++  | "SLOTS_UNKNOWN"
++  | "NO_PAYMENT_SLOTS";
+ 
+ export class LedgerError extends Error {
+   code: LedgerErrorCode;
+@@ -157,6 +163,25 @@ export const availableOffline = (l: OfflineLedger): bigint => {
+   return v > 0n ? v : 0n;
+ };
+ 
++/**
++ * Payments this device can still sign before the reservation runs out of receipt slots:
++ * slots left on-chain at the last sync, minus signed payments not yet resolved.
++ * null = no slot data yet (ledger saved before this check, or never synced).
++ */
++export const slotsLeft = (l: OfflineLedger): number | null => {
++  if (l.rentReserveOnChain === undefined || !l.paymentRent || BigInt(l.paymentRent) <= 0n) return null;
++  const v = Number(BigInt(l.rentReserveOnChain) / BigInt(l.paymentRent)) - l.pending.length;
++  return v > 0 ? v : 0;
++};
++
++async function fetchPaymentRent(connection: Connection): Promise<string | null> {
++  try {
++    return String(await connection.getMinimumBalanceForRentExemption(PAYMENT_SPACE));
++  } catch {
++    return null; // keep the last known value
++  }
++}
++
+ export type Phase = "Active" | "Expiring" | "Releasable";
+ 
+ export const phaseOf = (l: OfflineLedger, now: number): Phase =>
+@@ -224,16 +249,17 @@ export const deleteLedger = (reservation: string) => store.removeItem(reservatio
+ export function initLedgerIfAbsent(
+   reservation: string,
+   acct: ReservationAccount,
+-  metadata?: Partial<Pick<OfflineLedger, "maxPayments" | "clockOffset" | "decimals" | "symbol">>
++  metadata?: Partial<Pick<OfflineLedger, "maxPayments" | "paymentRent" | "clockOffset" | "decimals" | "symbol">>
+ ): Promise<OfflineLedger> {
+   return withLock(async () => {
+     const existing = await store.getItem<OfflineLedger>(reservation);
+     if (existing) {
+       const m = migrate(existing);
+-      if (m.restoredFromChain) {
+-        m.restoredFromChain = false;
+-        await store.setItem(reservation, m);
+-      }
++      // The wallet-history sync can create this ledger first, so fill any gaps.
++      m.restoredFromChain = false;
++      m.rentReserveOnChain ??= acct.rentReserve.toString();
++      m.paymentRent ??= metadata?.paymentRent;
++      await store.setItem(reservation, m);
+       return m;
+     }
+     const ledger: OfflineLedger = {
+@@ -242,6 +268,7 @@ export function initLedgerIfAbsent(
+       capacity: acct.capacity.toString(),
+       perPaymentCap: acct.perPaymentCap.toString(),
+       committedOnChain: acct.committed.toString(),
++      rentReserveOnChain: acct.rentReserve.toString(),
+       expiresAt: Number(acct.expiresAt),
+       settleDeadline: Number(acct.settleDeadline),
+       pending: [],
+@@ -264,6 +291,7 @@ export function refreshCommitted(reservation: string, acct: ReservationAccount):
+     const l = await store.getItem<OfflineLedger>(reservation);
+     if (!l) throw new LedgerError("NO_LEDGER");
+     l.committedOnChain = acct.committed.toString();
++    l.rentReserveOnChain = acct.rentReserve.toString();
+     l.syncedAt = Math.floor(Date.now() / 1000);
+     await store.setItem(reservation, l);
+     return l;
+@@ -292,6 +320,9 @@ export function debitForPayment(
+     if (req.amount <= 0n) throw new LedgerError("ZERO_AMOUNT");
+     if (req.amount > BigInt(l.perPaymentCap)) throw new LedgerError("OVER_PER_PAYMENT_CAP");
+     if (req.amount > availableOffline(l)) throw new LedgerError("INSUFFICIENT_OFFLINE_BALANCE");
++    const slots = slotsLeft(l);
++    if (slots === null) throw new LedgerError("SLOTS_UNKNOWN");
++    if (slots < 1) throw new LedgerError("NO_PAYMENT_SLOTS");
+     const sequence = l.nextSequence++;
+     const committedAfter = BigInt(l.committedOnChain) + pendingTotal(l) + req.amount;
+     l.pending.push({
+@@ -424,6 +455,8 @@ export async function reconcileWithChain(connection: Connection, ledger: Offline
+     return patchLedger(ledger.reservation, { legacy: true });
+   }
+ 
++  const paymentRent = reservation ? await fetchPaymentRent(connection) : null;
++
+   return withLock(async () => {
+     const latest = await store.getItem<OfflineLedger>(ledger.reservation);
+     if (!latest) throw new LedgerError("NO_LEDGER");
+@@ -434,7 +467,11 @@ export async function reconcileWithChain(connection: Connection, ledger: Offline
+       if (reservation.mint) m.mint = reservation.mint.toBase58();
+       if (reservation.delegate) m.delegate = reservation.delegate.toBase58();
+     }
+-    if (reservation) m.committedOnChain = reservation.committed.toString();
++    if (reservation) {
++      m.committedOnChain = reservation.committed.toString();
++      m.rentReserveOnChain = reservation.rentReserve.toString();
++      if (paymentRent) m.paymentRent = paymentRent;
++    }
+     m.withdrawn = !reservation;
+     m.syncedAt = Math.floor(Date.now() / 1000);
+     resolveSigned(m, settled, Boolean(reservation));
+@@ -457,7 +494,7 @@ export function patchLedger(reservation: string, patch: Partial<OfflineLedger>)
+ export function mergeChainIntoLedgers(
+   wallet: string,
+   h: WalletHistory,
+-  opts: { clockOffset?: number; tokens?: (mint: string) => { mint: string; decimals: number; symbol: string } | null } = {}
++  opts: { clockOffset?: number; paymentRent?: string; tokens?: (mint: string) => { mint: string; decimals: number; symbol: string } | null } = {}
+ ): Promise<void> {
+   return withLock(async () => {
+     const local = new Map<string, OfflineLedger>();
+@@ -544,7 +581,11 @@ export function mergeChainIntoLedgers(
+       }
+ 
+       l.pending = l.pending.filter((x) => !settled.has(x.paymentId));
+-      if (open) l.committedOnChain = r.committed;
++      if (open) {
++        l.committedOnChain = r.committed;
++        l.rentReserveOnChain = r.rentReserve;
++        if (opts.paymentRent) l.paymentRent = opts.paymentRent;
++      }
+       l.withdrawn = !open;
+       resolveSigned(l, new Set(settled.keys()), open);
+       l.nextSequence = Math.max(l.nextSequence, ...[...settled.values()].map((p) => p.sequence + 1));
+diff --git a/app/src/hooks/useWalletHistory.ts b/app/src/hooks/useWalletHistory.ts
+--- a/app/src/hooks/useWalletHistory.ts
++++ b/app/src/hooks/useWalletHistory.ts
+@@ -1,6 +1,6 @@
+ import { useCallback, useEffect, useRef, useState } from "react";
+ import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+-import { chainNow } from "../lib/pat";
++import { chainNow, PAYMENT_SPACE } from "../lib/pat";
+ import { loadCachedHistory, syncWalletHistory, type WalletHistory } from "../lib/chainHistory";
+ import { mergeChainIntoLedgers } from "../lib/ledger";
+ import { tokenMeta } from "../lib/tokens";
+@@ -39,7 +39,11 @@ export function useWalletHistory(online: boolean, onLedgersChanged: () => void)
+     try {
+       const fresh = await syncWalletHistory(connection, wallet);
+       const clockOffset = (await chainNow(connection)) - Math.floor(Date.now() / 1000);
+-      await mergeChainIntoLedgers(wallet, fresh, { clockOffset, tokens: tokenMeta });
++      const paymentRent = await connection
++        .getMinimumBalanceForRentExemption(PAYMENT_SPACE)
++        .then(String)
++        .catch(() => undefined);
++      await mergeChainIntoLedgers(wallet, fresh, { clockOffset, paymentRent, tokens: tokenMeta });
+       if (id !== run.current) return;
+       setHistory(fresh);
+       changed.current();
+diff --git a/app/src/components/ReserveForm.tsx b/app/src/components/ReserveForm.tsx
+--- a/app/src/components/ReserveForm.tsx
++++ b/app/src/components/ReserveForm.tsx
+@@ -130,7 +130,10 @@ export function ReserveForm({ onCreated }: { onCreated: () => void }) {
+       if (!acct) throw new Error("Reservation not found after confirmation");
+ 
+       const clockOffset = now - Math.floor(Date.now() / 1000);
+-      await initLedgerIfAbsent(reservation.toBase58(), acct, { maxPayments: max, clockOffset });
++      const paymentRent =
++        rents?.payment.toString() ??
++        (await connection.getMinimumBalanceForRentExemption(PAYMENT_SPACE).then(String).catch(() => undefined));
++      await initLedgerIfAbsent(reservation.toBase58(), acct, { maxPayments: max, paymentRent, clockOffset });
+ 
+       if (navigator.storage?.persist) await navigator.storage.persist().catch(() => undefined);
+ 
+diff --git a/app/src/components/PaymentFlows.tsx b/app/src/components/PaymentFlows.tsx
+--- a/app/src/components/PaymentFlows.tsx
++++ b/app/src/components/PaymentFlows.tsx
+@@ -14,6 +14,7 @@ import {
+   debitForPayment,
+   nowAdjusted,
+   rollbackPending,
++  slotsLeft,
+   LedgerError,
+   getMerchantPending,
+   removeMerchantPending,
+@@ -59,6 +60,8 @@ const LEDGER_MESSAGES: Partial<Record<string, string>> = {
+   OVER_PER_PAYMENT_CAP: "Amount exceeds the per-payment cap.",
+   INSUFFICIENT_OFFLINE_BALANCE: "Amount exceeds your available offline balance.",
+   WRONG_RAIL: "This reservation is for phone (USSD) payments and cannot sign QR payments.",
++  SLOTS_UNKNOWN: "Go online once so PAT can check how many payments this reservation has left.",
++  NO_PAYMENT_SLOTS: "This reservation has no payment slots left. Create a new reservation to keep paying.",
+ };
+ 
+ const when = (unix: number) =>
+@@ -226,7 +229,7 @@ export function SignPayment({
+                   )}
+                   {ledgers.map((ledger) => (
+                     <option key={ledger.reservation} value={ledger.reservation}>
+-                      {ledger.reservation.slice(0, 8)}… · {lamportsToSol(availableOffline(ledger))} SOL available
++                      {ledger.reservation.slice(0, 8)}… · {lamportsToSol(availableOffline(ledger))} SOL available · {slotsLeft(ledger) ?? "?"} payments left
+                     </option>
+                   ))}
+                 </select>
+diff --git a/app/src/__tests__/ledger.test.ts b/app/src/__tests__/ledger.test.ts
+--- a/app/src/__tests__/ledger.test.ts
++++ b/app/src/__tests__/ledger.test.ts
+@@ -16,7 +16,7 @@ vi.mock("localforage", () => ({
+   },
+ }));
+ 
+-const { availableOffline, debitForPayment, isLocked, isSignable, listLedgers, reconcileWithChain, LedgerError } = await import("../lib/ledger");
++const { availableOffline, debitForPayment, isLocked, isSignable, listLedgers, reconcileWithChain, mergeChainIntoLedgers, rollbackPending, slotsLeft, LedgerError } = await import("../lib/ledger");
+ type OfflineLedger = import("../lib/ledger").OfflineLedger;
+ 
+ const owner = Keypair.generate().publicKey.toBase58();
+@@ -28,6 +28,8 @@ const base = (over: Partial<OfflineLedger> = {}): OfflineLedger => ({
+   capacity: "1000",
+   perPaymentCap: "500",
+   committedOnChain: "100",
++  rentReserveOnChain: "20",
++  paymentRent: "10",
+   expiresAt: future,
+   settleDeadline: future + 1800,
+   pending: [],
+@@ -83,3 +85,55 @@ describe("legacy detection", () => {
+     expect(availableOffline(out)).toBe(0n);
+   });
+ });
++
++describe("receipt slots (F2)", () => {
++  const now = () => Math.floor(Date.now() / 1000);
++  const sign = (l: OfflineLedger, id: string) =>
++    debitForPayment(l.reservation, { paymentId: id.repeat(32), amount: 1n }, now());
++
++  it("allows the last slot, then refuses", async () => {
++    const l = base();
++    db.set(l.reservation, l);
++    await sign(l, "01");
++    await sign(l, "02");
++    await expect(sign(l, "03")).rejects.toMatchObject({ code: "NO_PAYMENT_SLOTS" });
++  });
++
++  it("frees the slot when a signature is rolled back", async () => {
++    const l = base({ rentReserveOnChain: "10" });
++    db.set(l.reservation, l);
++    await sign(l, "01");
++    await rollbackPending("01".repeat(32));
++    await expect(sign(l, "02")).resolves.toBeDefined();
++  });
++
++  it("refuses a ledger saved without slot data until a sync fills it", async () => {
++    const l = base({ rentReserveOnChain: undefined, paymentRent: undefined });
++    db.set(l.reservation, l);
++    await expect(sign(l, "01")).rejects.toMatchObject({ code: "SLOTS_UNKNOWN" });
++    await mergeChainIntoLedgers(owner, { payments: [], reservations: [{ ...chain(l), rentReserve: "30" }] } as never, {
++      paymentRent: "10",
++    });
++    const [synced] = await listLedgers(owner);
++    expect(slotsLeft(synced)).toBe(3);
++  });
++
++  it("does not count a payment twice after it settles", async () => {
++    const l = base();
++    db.set(l.reservation, l);
++    await sign(l, "01");
++    const payment = { payer: owner, reservation: l.reservation, paymentId: "01".repeat(32), sequence: 0, amount: "1" };
++    await mergeChainIntoLedgers(owner, { payments: [payment], reservations: [{ ...chain(l), rentReserve: "10" }] } as never, {
++      paymentRent: "10",
++    });
++    const [synced] = await listLedgers(owner);
++    expect(slotsLeft(synced)).toBe(1);
++  });
++});
++
++function chain(l: OfflineLedger) {
++  return {
++    reservation: l.reservation, status: "OPEN", capacity: l.capacity, perPaymentCap: l.perPaymentCap,
++    committed: l.committedOnChain, expiresAt: l.expiresAt, settleDeadline: l.settleDeadline,
++  };
++}

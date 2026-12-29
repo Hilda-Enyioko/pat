@@ -16,8 +16,19 @@ vi.mock("localforage", () => ({
   },
 }));
 
-const { availableOffline, debitForPayment, isLocked, isSignable, listLedgers, reconcileWithChain, LedgerError } = await import("../lib/ledger");
-type OfflineLedger = import("../lib/ledger").OfflineLedger;
+const {
+  availableOffline,
+  debitForPayment,
+  isLocked,
+  isSignable,
+  listLedgers,
+  reconcileWithChain,
+  mergeChainIntoLedgers,
+  rollbackPending,
+  slotsLeft,
+  LedgerError,
+} = await import("../lib/ledger.js");
+type OfflineLedger = import("../lib/ledger.js").OfflineLedger;
 
 const owner = Keypair.generate().publicKey.toBase58();
 const future = Math.floor(Date.now() / 1000) + 3600;
@@ -28,6 +39,8 @@ const base = (over: Partial<OfflineLedger> = {}): OfflineLedger => ({
   capacity: "1000",
   perPaymentCap: "500",
   committedOnChain: "100",
+  rentReserveOnChain: "20",
+  paymentRent: "10",
   expiresAt: future,
   settleDeadline: future + 1800,
   pending: [],
@@ -83,3 +96,55 @@ describe("legacy detection", () => {
     expect(availableOffline(out)).toBe(0n);
   });
 });
+
+describe("receipt slots (F2)", () => {
+  const now = () => Math.floor(Date.now() / 1000);
+  const sign = (l: OfflineLedger, id: string) =>
+    debitForPayment(l.reservation, { paymentId: id.repeat(32), amount: 1n }, now());
+
+  it("allows the last slot, then refuses", async () => {
+    const l = base();
+    db.set(l.reservation, l);
+    await sign(l, "01");
+    await sign(l, "02");
+    await expect(sign(l, "03")).rejects.toMatchObject({ code: "NO_PAYMENT_SLOTS" });
+  });
+
+  it("frees the slot when a signature is rolled back", async () => {
+    const l = base({ rentReserveOnChain: "10" });
+    db.set(l.reservation, l);
+    await sign(l, "01");
+    await rollbackPending("01".repeat(32));
+    await expect(sign(l, "02")).resolves.toBeDefined();
+  });
+
+  it("refuses a ledger saved without slot data until a sync fills it", async () => {
+    const l = base({ rentReserveOnChain: undefined, paymentRent: undefined });
+    db.set(l.reservation, l);
+    await expect(sign(l, "01")).rejects.toMatchObject({ code: "SLOTS_UNKNOWN" });
+    await mergeChainIntoLedgers(owner, { payments: [], reservations: [{ ...chain(l), rentReserve: "30" }] } as never, {
+      paymentRent: "10",
+    });
+    const [synced] = await listLedgers(owner);
+    expect(slotsLeft(synced)).toBe(3);
+  });
+
+  it("does not count a payment twice after it settles", async () => {
+    const l = base();
+    db.set(l.reservation, l);
+    await sign(l, "01");
+    const payment = { payer: owner, reservation: l.reservation, paymentId: "01".repeat(32), sequence: 0, amount: "1" };
+    await mergeChainIntoLedgers(owner, { payments: [payment], reservations: [{ ...chain(l), rentReserve: "10" }] } as never, {
+      paymentRent: "10",
+    });
+    const [synced] = await listLedgers(owner);
+    expect(slotsLeft(synced)).toBe(1);
+  });
+});
+
+function chain(l: OfflineLedger) {
+  return {
+    reservation: l.reservation, status: "OPEN", capacity: l.capacity, perPaymentCap: l.perPaymentCap,
+    committed: l.committedOnChain, expiresAt: l.expiresAt, settleDeadline: l.settleDeadline,
+  };
+}

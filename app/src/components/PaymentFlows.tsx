@@ -14,6 +14,7 @@ import {
   debitForPayment,
   nowAdjusted,
   rollbackPending,
+  slotsLeft,
   LedgerError,
   getMerchantPending,
   removeMerchantPending,
@@ -59,6 +60,8 @@ const LEDGER_MESSAGES: Partial<Record<string, string>> = {
   OVER_PER_PAYMENT_CAP: "Amount exceeds the per-payment cap.",
   INSUFFICIENT_OFFLINE_BALANCE: "Amount exceeds your available offline balance.",
   WRONG_RAIL: "This reservation is for phone (USSD) payments and cannot sign QR payments.",
+  SLOTS_UNKNOWN: "Go online once so PAT can check how many payments this reservation has left.",
+  NO_PAYMENT_SLOTS: "This reservation has no payment slots left. Create a new reservation to keep paying.",
 };
 
 const when = (unix: number) =>
@@ -226,7 +229,7 @@ export function SignPayment({
                   )}
                   {ledgers.map((ledger) => (
                     <option key={ledger.reservation} value={ledger.reservation}>
-                      {ledger.reservation.slice(0, 8)}… · {lamportsToSol(availableOffline(ledger))} SOL available
+                      {ledger.reservation.slice(0, 8)}… · {lamportsToSol(availableOffline(ledger))} SOL available · {slotsLeft(ledger) ?? "?"} payments left
                     </option>
                   ))}
                 </select>
