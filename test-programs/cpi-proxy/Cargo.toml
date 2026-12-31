@@ -1,0 +1,11 @@
+[package]
+name = "cpi-proxy"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+anchor-lang = "1.2.0"
+solana-program-entrypoint = "3"

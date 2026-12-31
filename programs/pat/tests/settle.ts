@@ -309,12 +309,12 @@ describe("settle", () => {
     await expectCode(settleHonest(merchantKp, payer, i), "InvalidIntentWindow");
   });
 
-  it("stops after max_payments: rent_reserve runs out", async () => {
+  it("keeps settling after the prepaid receipts run out", async () => {
     const { payer, reservation, state } = await openReservation(1, 1, 1); // rent for one payment only
     const a = makeIntent(payer, merchantKp.publicKey, reservation, state.createdAt, SOL(0.1), SOL(0.1), 0);
     const b = makeIntent(payer, merchantKp.publicKey, reservation, state.createdAt, SOL(0.1), SOL(0.2), 1);
     await settleHonest(merchantKp, payer, a);
-    await expectCode(settleHonest(merchantKp, payer, b), "RentReserveExhausted");
+    await settleHonest(merchantKp, payer, b); // the settler bears the rent
   });
 
   // ---------- oversubscription: the Day 2 headline ----------

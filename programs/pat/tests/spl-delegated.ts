@@ -246,9 +246,9 @@ describe("SPL delegated rail", () => {
     expect(await merchantBal()).to.equal(before);
   });
 
-  it("stops after max_payments", async () => {
+  it("keeps settling after the prepaid receipts run out", async () => {
     const { reservation } = await openReservation({ maxPayments: 1 });
     await settle({ reservation, amount: 1 });
-    await expectFails(settle({ reservation, amount: 1 }), /RentReserveExhausted/);
+    await settle({ reservation, amount: 1 }); // the delegate bears the rent
   });
 });

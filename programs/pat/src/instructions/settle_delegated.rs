@@ -1,3 +1,4 @@
+// settle_delegated.rs
 use anchor_lang::prelude::*;
 use anchor_spl::token::{transfer_checked, Mint, Token, TokenAccount, TransferChecked};
 
@@ -10,7 +11,7 @@ use crate::state::*;
 #[derive(Accounts)]
 #[instruction(payment_id: [u8; 32])]
 pub struct SettleDelegated<'info> {
-    /// The reservation's delegate (keeper key). Fronts Payment rent, reimbursed from rent_reserve.
+    /// Fronts `Payment` rent and receives reimbursement from `rent_reserve`.
     #[account(mut)]
     pub delegate: Signer<'info>,
 
@@ -31,12 +32,10 @@ pub struct SettleDelegated<'info> {
     )]
     pub merchant_entry: Account<'info, Merchant>,
 
-    /// Must be the mint this reservation was funded with. A SOL (QR) reservation has
-    /// `mint == None`, so it can never be settled through this instruction.
+    /// Must match the reservation's mint; SOL reservations cannot settle here.
     #[account(constraint = Some(mint.key()) == reservation.mint @ PatError::MintMismatch)]
     pub mint: Account<'info, Mint>,
 
-    /// Escrow: the reservation PDA's associated token account.
     #[account(
         mut,
         associated_token::mint = mint,
@@ -44,7 +43,6 @@ pub struct SettleDelegated<'info> {
     )]
     pub vault: Account<'info, TokenAccount>,
 
-    /// Tokens can only go to a token account owned by the registered payout address.
     #[account(
         mut,
         token::mint = mint,
@@ -52,7 +50,7 @@ pub struct SettleDelegated<'info> {
     )]
     pub merchant_token_account: Account<'info, TokenAccount>,
 
-    /// Same replay guard as `settle`: a second settle with this payment_id fails at `init`.
+    /// Acts as both the settlement record and replay guard via `init`.
     #[account(
         init,
         payer = delegate,
@@ -67,7 +65,7 @@ pub struct SettleDelegated<'info> {
 }
 
 pub fn handle_settle_delegated(
-    ctx: Context<SettleDelegated>,
+    ctx: Context<SettleDelegated<'_>>,
     payment_id: [u8; 32],
     amount: u64,
 ) -> Result<()> {
@@ -79,13 +77,13 @@ pub fn handle_settle_delegated(
     let decimals = ctx.accounts.mint.decimals;
     let merchant_owner = ctx.accounts.merchant_entry.payout;
 
-    // Rail, signer, window, per-payment cap, capacity.
     let (sequence, owner, reservation_id, bump) = {
         let r = &ctx.accounts.reservation;
-        let expected = r.delegate.ok_or(error!(PatError::ReservationNotDelegated))?;
+        let expected = r
+            .delegate
+            .ok_or_else(|| error!(PatError::ReservationNotDelegated))?;
         require_keys_eq!(expected, delegate_key, PatError::NotDelegate);
-        // No offline intent on this rail: payments must be live, inside the spending
-        // window. The grace period exists for offline intents and doesn't apply here.
+        // Live payments only; the grace period applies to offline intents.
         require!(now < r.expires_at, PatError::ReservationExpired);
         r.check_can_settle(amount, now)?;
         (r.payments_settled, r.owner, r.reservation_id, r.bump)
@@ -94,11 +92,12 @@ pub fn handle_settle_delegated(
     let rent = Rent::get()?;
     let payment_rent = rent.minimum_balance(Payment::SPACE);
 
+    let reimbursement;
     {
         let r = &mut ctx.accounts.reservation;
-        require!(r.rent_reserve >= payment_rent, PatError::RentReserveExhausted);
+        reimbursement = payment_rent.min(r.rent_reserve);
         r.commit(amount)?;
-        r.rent_reserve -= payment_rent;
+        r.rent_reserve -= reimbursement;
     }
 
     {
@@ -109,7 +108,7 @@ pub fn handle_settle_delegated(
         p.merchant = merchant_owner;
         p.amount = amount;
         p.status = PaymentStatus::Settled;
-        p.intent_created_at = now; // no intent on this rail
+        p.intent_created_at = now;
         p.settled_at = now;
         p.settled_slot = clock.slot;
         p.sequence = sequence;
@@ -118,7 +117,6 @@ pub fn handle_settle_delegated(
         p.bump = ctx.bumps.payment;
     }
 
-    // Tokens: vault -> merchant, signed by the reservation PDA.
     let id_bytes = reservation_id.to_le_bytes();
     let signer_seeds: &[&[&[u8]]] = &[&[RESERVATION_SEED, owner.as_ref(), &id_bytes, &[bump]]];
     transfer_checked(
@@ -136,32 +134,38 @@ pub fn handle_settle_delegated(
         decimals,
     )?;
 
-    // Lamports: reimburse the delegate for the Payment rent it fronted.
     let reservation_info = ctx.accounts.reservation.to_account_info();
     {
         let mut lamports = reservation_info.try_borrow_mut_lamports()?;
-        **lamports = (**lamports)
-            .checked_sub(payment_rent)
-            .ok_or(error!(PatError::Overflow))?;
+        **lamports = lamports
+            .checked_sub(reimbursement)
+            .ok_or_else(|| error!(PatError::Overflow))?;
     }
-    credit(&ctx.accounts.delegate.to_account_info(), payment_rent)?;
+    credit(&ctx.accounts.delegate.to_account_info(), reimbursement)?;
 
-    // Invariants: tokens in the vault cover what is uncommitted; lamports cover rent + rent_reserve.
     ctx.accounts.vault.reload()?;
-    let r = &ctx.accounts.reservation;
+    let (uncommitted, required) = {
+        let r = &ctx.accounts.reservation;
+        let uncommitted = r
+            .capacity
+            .checked_sub(r.committed)
+            .ok_or_else(|| error!(PatError::Overflow))?;
+        let required = rent
+            .minimum_balance(Reservation::SPACE)
+            .checked_add(r.rent_reserve)
+            .ok_or_else(|| error!(PatError::Overflow))?;
+        (uncommitted, required)
+    };
     require!(
-        ctx.accounts.vault.amount >= r.capacity - r.committed,
+        ctx.accounts.vault.amount >= uncommitted,
         PatError::TokenInvariantBroken
     );
-    let required = rent
-        .minimum_balance(Reservation::SPACE)
-        .checked_add(r.rent_reserve)
-        .ok_or(error!(PatError::Overflow))?;
     require!(
         reservation_info.lamports() >= required,
         PatError::LamportInvariantBroken
     );
 
+    let r = &ctx.accounts.reservation;
     emit!(PaymentSettled {
         reservation: reservation_key,
         payment: ctx.accounts.payment.key(),

@@ -9,7 +9,7 @@ use litesvm::{
     LiteSVM,
 };
 use solana_address::Address;
-use solana_instruction::Instruction;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_message::Message;
 use solana_signer::Signer;
@@ -18,11 +18,12 @@ use solana_transaction::Transaction;
 use solana_sdk_ids::{ed25519_program, sysvar::instructions};
 
 use pat::constants::*;
-use pat::events::{ PaymentSettled, ReservationCreated, ReservationWithdrawn};
-use pat::state::{ Payment, PaymentIntent, Reservation};
+use pat::events::{PaymentSettled, ReservationCreated, ReservationWithdrawn};
+use pat::state::{Payment, PaymentIntent, Reservation};
 
 const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 const PROGRAM_SO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/deploy/pat.so");
+const PROXY_SO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/deploy/cpi_proxy.so");
 const BASE_TS: i64 = 1_700_000_000;
 const CAPACITY: u64 = 1_000_000_000;
 const PER_PAYMENT_CAP: u64 = 800_000_000;
@@ -31,7 +32,6 @@ const RESERVATION_ID: u64 = 42;
 
 type TxResult = Result<TransactionMetadata, FailedTransactionMetadata>;
 
-/// Conversion between LiteSVM Address and Anchor Pubkey
 #[inline]
 fn pk(addr: &Address) -> Pubkey {
     Pubkey::new_from_array(addr.to_bytes())
@@ -425,14 +425,21 @@ fn per_payment_cap_is_enforced() {
 }
 
 #[test]
-fn rent_reserve_limits_the_number_of_payments() {
+fn settle_past_the_prepaid_receipts_charges_the_settler() {
     let mut f = Fixture::new(CAPACITY, PER_PAYMENT_CAP, 1);
-    let first = f.intent(1, 10_000_000, 0, 10_000_000);
-    f.settle(&first).expect("first payment uses the only prepaid receipt");
+    let first = f.intent(1, 100_000_000, 0, 100_000_000);
+    let second = f.intent(2, 100_000_000, 1, 200_000_000);
+    f.settle(&first).expect("uses the only prepaid receipt");
 
-    let second = f.intent(2, 10_000_000, 1, 20_000_000);
-    expect_err(f.settle(&second), "RentReserveExhausted");
-    assert_eq!(f.reservation_state().unwrap().payments_settled, 1);
+    let settler = pk(&f.relayer.pubkey());
+    let before = f.lamports(&settler);
+    let merchant_before = f.lamports(&second.merchant);
+    f.settle(&second).expect("settles without a prepaid receipt");
+
+    assert_eq!(f.lamports(&second.merchant) - merchant_before, 100_000_000);
+    assert_eq!(before - f.lamports(&settler), f.payment_rent + 10_000);
+    let r = f.reservation_state().unwrap();
+    assert_eq!((r.rent_reserve, r.committed, r.payments_settled), (0, 200_000_000, 2));
 }
 
 #[test]
@@ -455,7 +462,8 @@ fn intent_expiry_is_not_enforced_on_chain_before_the_deadline() {
     let intent = f.intent(1, 100_000_000, 0, 100_000_000);
 
     f.warp_to(f.expires_at + 100);
-    f.settle(&intent).expect("an expired intent can still settle inside the grace window");
+    f.settle(&intent)
+        .expect("an expired intent can still settle inside the grace window");
 }
 
 #[test]
@@ -665,19 +673,25 @@ fn debug_ed25519_precompile_account() {
 const PACKET_DATA_SIZE: usize = 1232;
 
 fn cu_limit_ix(units: u32) -> Instruction {
-    let mut data = vec![2u8]; // ComputeBudget::SetComputeUnitLimit
+    let mut data = vec![2u8];
     data.extend_from_slice(&units.to_le_bytes());
-    Instruction { program_id: solana_sdk_ids::compute_budget::ID, accounts: vec![], data }
+    Instruction {
+        program_id: solana_sdk_ids::compute_budget::ID,
+        accounts: vec![],
+        data,
+    }
 }
 
 fn build_tx(svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair) -> Transaction {
     svm.expire_blockhash();
     let signers: Vec<&Keypair> = vec![payer];
-    Transaction::new(&signers[..], Message::new(ixs, Some(&payer.pubkey())), svm.latest_blockhash())
+    Transaction::new(
+        &signers[..],
+        Message::new(ixs, Some(&payer.pubkey())),
+        svm.latest_blockhash(),
+    )
 }
 
-/// Legacy wire size: compact-u16 signature count + 64 bytes per signature + message.
-/// LiteSVM may not enforce the packet limit, so we measure it ourselves.
 fn wire_size(tx: &Transaction) -> usize {
     1 + 64 * tx.signatures.len() + tx.message.serialize().len()
 }
@@ -685,17 +699,17 @@ fn wire_size(tx: &Transaction) -> usize {
 #[test]
 fn q11_how_many_settles_fit_in_one_transaction() {
     const MAX_TRY: usize = 6;
-    const AMOUNT: u64 = 1_000_000; // 0.001 SOL; merchant is airdropped, so Q8 cannot interfere
+    const AMOUNT: u64 = 1_000_000;
     let mut best_ok = 0usize;
     let mut first_failure = String::from("none within MAX_TRY");
 
     for n in 1..=MAX_TRY {
-        let mut f = Fixture::new(CAPACITY, PER_PAYMENT_CAP, 100); // fresh state per attempt
+        let mut f = Fixture::new(CAPACITY, PER_PAYMENT_CAP, 100);
         let settler = pk(&f.relayer.pubkey());
         let mut ixs = vec![cu_limit_ix(1_400_000)];
         for k in 0..n {
             let intent = f.intent((k + 1) as u8, AMOUNT, k as u32, AMOUNT * (k as u64 + 1));
-            ixs.push(ed_ix_signed_by(&f.owner, &intent)); // ed25519 ix must sit right before its settle
+            ixs.push(ed_ix_signed_by(&f.owner, &intent));
             ixs.push(settle_ix(&settler, &intent.merchant, &intent));
         }
         let tx = build_tx(&mut f.svm, &ixs, &f.relayer);
@@ -711,14 +725,20 @@ fn q11_how_many_settles_fit_in_one_transaction() {
                 let r = f.reservation_state().unwrap();
                 assert_eq!(r.payments_settled as usize, n);
                 assert_eq!(r.committed, AMOUNT * n as u64);
-                // The settler is reimbursed the receipt rent, so its net loss is the fee only.
                 let fee = relayer_before.saturating_sub(f.lamports(&settler));
-                println!("Q11_ROW n={n} bytes={bytes} cu={} fee_lamports={fee} OK", meta.compute_units_consumed);
+                println!(
+                    "Q11_ROW n={n} bytes={bytes} cu={} fee_lamports={fee} OK",
+                    meta.compute_units_consumed
+                );
                 best_ok = n;
             }
             Err(failed) => {
                 let logs = failed.meta.logs.join(" ");
-                let why = if logs.contains("exceeded") { "compute" } else { "other" };
+                let why = if logs.contains("exceeded") {
+                    "compute"
+                } else {
+                    "other"
+                };
                 println!("Q11_ROW n={n} bytes={bytes} FAILED ({why}) err={:?}", failed.err);
                 first_failure = format!("{why}: {:?}", failed.err);
                 break;
@@ -730,25 +750,24 @@ fn q11_how_many_settles_fit_in_one_transaction() {
 }
 
 #[test]
-fn slot_dust_settle_burns_the_only_receipt_slot_while_capacity_remains() {
-    let mut f = Fixture::new(CAPACITY, PER_PAYMENT_CAP, 1); // payer chooses N = 1
-    let honest = f.intent(1, 200_000_000, 0, 200_000_000); // merchant accepted this offline
+fn slot_dust_settle_no_longer_blocks_the_honest_sale() {
+    let mut f = Fixture::new(CAPACITY, PER_PAYMENT_CAP, 1);
+    let honest = f.intent(1, 200_000_000, 0, 200_000_000);
 
-    let own = Keypair::new(); // attacker-controlled payee, pre-funded so rent-state cannot interfere
+    let own = Keypair::new();
     f.svm.airdrop(&own.pubkey(), LAMPORTS_PER_SOL / 10).unwrap();
-    let mut dust = f.intent(2, 1, 0, 1); // 1 lamport; if a minimum amount exists, this fails: tell me the code
+    let mut dust = f.intent(2, 1, 0, 1);
     dust.merchant = pk(&own.pubkey());
-    let ed = ed_ix_signed_by(&f.owner, &dust); // sign after changing the payee
+    let ed = ed_ix_signed_by(&f.owner, &dust);
     f.settle_raw(ed, &dust, dust.merchant).expect("dust self-payment settles");
 
     assert_eq!(f.reservation_state().unwrap().committed, 1);
-    expect_err(f.settle(&honest), "RentReserveExhausted");
-    assert!(f.payment_state(&honest).is_none());
-    println!("SLOT_BURN_RESULT ok: one 1-lamport settle made a 0.2 SOL sale unsettleable");
+    f.settle(&honest).expect("honest sale still settles");
+    assert!(f.payment_state(&honest).is_some());
 }
 
 #[test]
-fn slot_one_receipt_cannot_honour_two_offline_sales_though_capacity_covers_both() {
+fn slot_one_receipt_still_honours_two_offline_sales() {
     let mut f = Fixture::new(CAPACITY, PER_PAYMENT_CAP, 1);
     let m2 = Keypair::new();
     f.svm.airdrop(&m2.pubkey(), LAMPORTS_PER_SOL).unwrap();
@@ -758,8 +777,8 @@ fn slot_one_receipt_cannot_honour_two_offline_sales_though_capacity_covers_both(
 
     f.settle(&a).expect("first sale settles");
     let ed = ed_ix_signed_by(&f.owner, &b);
-    expect_err(f.settle_raw(ed, &b, b.merchant), "RentReserveExhausted");
-    assert!(f.reservation_state().unwrap().remaining() >= 200_000_000);
+    f.settle_raw(ed, &b, b.merchant).expect("second sale settles too");
+    assert_eq!(f.reservation_state().unwrap().committed, 400_000_000);
 }
 
 #[test]
@@ -770,4 +789,40 @@ fn slot_count_is_derivable_from_the_reservation_account() {
     let i1 = f.intent(1, 10_000_000, 0, 10_000_000);
     f.settle(&i1).unwrap();
     assert_eq!(slots(&f), 2);
+}
+
+#[test]
+fn settle_invoked_through_a_cpi_is_rejected() {
+    let mut f = Fixture::default();
+    let proxy = Pubkey::new_from_array([7; 32]);
+    f.svm
+        .add_program_from_file(proxy, PROXY_SO)
+        .expect("build cpi-proxy first");
+
+    let intent = f.intent(1, 100_000_000, 0, 100_000_000);
+    let settler = pk(&f.relayer.pubkey());
+    let mut ix = settle_ix(&settler, &intent.merchant, &intent);
+    ix.accounts.insert(0, AccountMeta::new_readonly(pat::ID, false));
+    ix.program_id = proxy;
+
+    let ed = ed_ix_signed_by(&f.owner, &intent);
+    expect_err(send(&mut f.svm, &[ed, ix], &f.relayer, &[]), "InvalidSignature");
+    assert!(f.payment_state(&intent).is_none());
+}
+
+#[test]
+fn dust_settle_to_an_unfunded_merchant_fails_and_changes_nothing() {
+    let mut f = Fixture::default();
+    let fresh = Keypair::new();
+    let mut dust = f.intent(1, 1, 0, 1);
+    dust.merchant = pk(&fresh.pubkey());
+
+    let ed = ed_ix_signed_by(&f.owner, &dust);
+    let failed = f.settle_raw(ed, &dust, dust.merchant).expect_err("rent rule");
+    assert!(format!("{:?}", failed.err).contains("InsufficientFundsForRent"));
+    assert!(f.payment_state(&dust).is_none());
+
+    f.svm.airdrop(&fresh.pubkey(), LAMPORTS_PER_SOL / 100).unwrap();
+    let ed = ed_ix_signed_by(&f.owner, &dust);
+    f.settle_raw(ed, &dust, dust.merchant).expect("settles after funding");
 }

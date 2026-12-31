@@ -640,10 +640,10 @@ fn settle_delegated_double_settle_is_rejected() {
 }
 
 #[test]
-fn settle_delegated_stops_when_the_rent_reserve_runs_out() {
+fn settle_delegated_still_works_when_the_rent_reserve_is_empty() {
     let mut f = TFixture::with(CAPACITY, PER_PAYMENT_CAP, 1);
     f.settle(1, 10_000_000).expect("first payment uses the only prepaid receipt");
-    expect_err(f.settle(2, 10_000_000), "RentReserveExhausted");
+    f.settle(2, 10_000_000).expect("the delegate bears the rent");
     f.assert_invariants();
 }
 
